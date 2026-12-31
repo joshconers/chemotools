@@ -22,6 +22,8 @@ from chemotools._deprecation import (
 )
 from chemotools._doc_mixin import DocLinkMixin
 
+from ._gcv import _DEFAULT_MAX_WINDOW_LENGTH, _gcv_score, _select_window
+
 
 class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstimator):
     """
@@ -29,8 +31,9 @@ class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstim
 
     Parameters
     ----------
-    window_length : int, optional, default=3
-        The size of the window to use for the mean filter. Must be odd. Default is 3.
+    window_length : int or "auto", default=3
+        A positive window length. With "auto", fit selects one window across
+        the training spectra by generalized cross-validation (GCV).
 
     mode : str, optional, default="nearest"
         The mode to use for the mean filter. Can be "nearest", "constant", "reflect",
@@ -39,26 +42,35 @@ class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstim
     window_size : int, optional
         Deprecated alias for ``window_length``.
 
+    max_window_length : int, default=51
+        Upper bound for automatic selection. Only odd lengths from 3 up to
+        the smaller of this bound and the spectrum length are considered.
+        Equal scores favor the shorter window.
+
     Attributes
     ----------
     n_features_in_ : int
         The number of features in the training data.
 
+    window_length_ : int
+        The window length used to transform spectra after fitting.
+
     Examples
     --------
-    >>> from chemotools.datasets import load_fermentation_train
     >>> from chemotools.smooth import MeanFilter
-    >>> # Load sample data
-    >>> X, _ = load_fermentation_train()
-    >>> # Initialize MeanFilter
-    >>> mf = MeanFilter()
-    MeanFilter()
-    >>> # Fit and transform the data
-    >>> X_smoothed = mf.fit_transform(X)
+    >>> X = [[0., 1., 2., 4., 2., 1., 0.]]
+    >>> mf = MeanFilter(window_length="auto").fit(X)
+    >>> mf.window_length_
+    3
+    >>> X_smoothed = mf.transform(X)
     """
 
     _parameter_constraints: dict = {
-        "window_length": [Interval(Integral, 1, None, closed="left")],
+        "window_length": [
+            Interval(Integral, 1, None, closed="left"),
+            StrOptions({"auto"}),
+        ],
+        "max_window_length": [Interval(Integral, 3, None, closed="left")],
         "mode": [StrOptions({"nearest", "constant", "reflect", "wrap", "mirror"})],
         "window_size": [
             Interval(Integral, 3, None, closed="left"),
@@ -68,13 +80,20 @@ class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstim
 
     def __init__(
         self,
-        window_length: int = 3,
+        window_length: int | Literal["auto"] = 3,
         mode: Literal["nearest", "constant", "reflect", "wrap", "mirror"] = "nearest",
         window_size=DEPRECATED_PARAMETER,
+        *,
+        max_window_length: int = _DEFAULT_MAX_WINDOW_LENGTH,
     ) -> None:
         self.window_length = window_length
         self.window_size = window_size
         self.mode = mode
+        self.max_window_length = max_window_length
+
+    def __setstate__(self, state: dict) -> None:
+        super().__setstate__(state)
+        self.__dict__.setdefault("max_window_length", _DEFAULT_MAX_WINDOW_LENGTH)
 
     def fit(self, X: np.ndarray, y=None) -> "MeanFilter":
         """
@@ -93,7 +112,7 @@ class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstim
         self : MeanFilter
             The fitted transformer.
         """
-        # Validate the input parameters
+        self.__dict__.pop("window_length_", None)
         self._validate_params()
 
         # Check that X is a 2D array and has only finite values
@@ -101,7 +120,7 @@ class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstim
             self, X, y="no_validation", ensure_2d=True, reset=True, dtype=np.float64
         )
 
-        self.window_length_ = resolve_renamed_parameter(
+        window_length = resolve_renamed_parameter(
             new_name="window_length",
             new_value=self.window_length,
             new_default=3,
@@ -109,7 +128,26 @@ class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstim
             old_value=self.window_size,
         )
 
+        if window_length == "auto":
+            window_length = _select_window(
+                X, 3, self.max_window_length, self._score_window
+            )
+        self.window_length_ = window_length
         return self
+
+    def _score_window(self, X: np.ndarray, window: int) -> float:
+        half = window // 2
+        diagonal_hits = X.shape[1]
+        # Count extra copies of each channel in its own padded window.
+        if self.mode == "nearest":
+            diagonal_hits += 2 * half
+        elif self.mode == "mirror":
+            diagonal_hits += 2 * (half // 2)
+        elif self.mode == "reflect":
+            diagonal_hits += 2 * ((half + 1) // 2)
+
+        smoothed = uniform_filter1d(X, size=window, mode=self.mode, axis=1)
+        return _gcv_score(X, smoothed, diagonal_hits / window)
 
     def transform(self, X: np.ndarray, y=None) -> np.ndarray:
         """
@@ -129,7 +167,7 @@ class MeanFilter(DocLinkMixin, TransformerMixin, OneToOneFeatureMixin, BaseEstim
             The transformed data.
         """
         # Check that the estimator is fitted
-        check_is_fitted(self, "n_features_in_")
+        check_is_fitted(self, "window_length_")
 
         # Check that X is a 2D array and has only finite values
         X_ = validate_data(

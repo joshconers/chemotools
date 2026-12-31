@@ -19,8 +19,7 @@ from chemotools._deprecation import (
 )
 
 from ._base import _BaseFIRFilter, _KernelNormalizationError
-
-_DEFAULT_MAX_WINDOW_LENGTH = 51
+from ._gcv import _DEFAULT_MAX_WINDOW_LENGTH, _gcv_score, _select_window
 
 
 class SavitzkyGolayFilter(_BaseFIRFilter):
@@ -148,6 +147,8 @@ class SavitzkyGolayFilter(_BaseFIRFilter):
         self : SavitzkyGolayFilter
             The fitted transformer.
         """
+        self.__dict__.pop("kernel_", None)
+        self.__dict__.pop("window_length_", None)
         self.polyorder_ = resolve_renamed_parameter(
             new_name="polyorder",
             new_value=self.polyorder,
@@ -182,38 +183,12 @@ class SavitzkyGolayFilter(_BaseFIRFilter):
         if window_length != "auto":
             return window_length
 
-        self.__dict__.pop("kernel_", None)
         if self.axis != 1:
             raise ValueError('window_length="auto" requires axis=1.')
 
-        n_features = X.shape[1]
-        minimum = max(3, self.polyorder_ + 2)
-        maximum = min(self.max_window_length, n_features)
-        first_odd = minimum if minimum % 2 else minimum + 1
-        windows = range(first_odd, maximum + 1, 2)
-        if not windows:
-            raise ValueError(
-                f"No eligible odd window length between {minimum} and {maximum} "
-                f"(n_features={n_features}). "
-                "Reduce polyorder or increase max_window_length if the spectrum allows."
-            )
-
-        # A common scale avoids overflow when squaring residuals.
-        scale = np.max(np.abs(X))
-        if scale > 0:
-            X = X / scale
-
-        best_window = None
-        best_score = np.inf
-        for window in windows:
-            score = self._score_window(X, window)
-            if score < best_score:
-                best_score = score
-                best_window = window
-
-        if best_window is None:
-            raise ValueError("Could not score any window. Try a smaller polyorder.")
-        return best_window
+        return _select_window(
+            X, max(3, self.polyorder_ + 2), self.max_window_length, self._score_window
+        )
 
     def _score_window(self, X: np.ndarray, window_length: int) -> float:
         candidate = SavitzkyGolayFilter(window_length, self.polyorder_, self.mode)
@@ -238,13 +213,8 @@ class SavitzkyGolayFilter(_BaseFIRFilter):
             if rank < self.polyorder_ + 1:
                 return np.inf
 
-        n_features = X.shape[1]
-        residual_fraction = 1 - candidate._smoothing_trace(n_features) / n_features
-        if residual_fraction <= np.finfo(np.float64).eps:
-            return np.inf
-
-        residuals = X - candidate.transform(X)
-        return float(np.mean(residuals**2) / residual_fraction**2)
+        trace = candidate._smoothing_trace(X.shape[1])
+        return _gcv_score(X, candidate.transform(X), trace)
 
     def _smoothing_trace(self, n_features: int) -> float:
         half = self._half_

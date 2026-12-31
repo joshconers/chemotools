@@ -142,7 +142,9 @@ def test_auto_window_rejects_identity_kernel(monkeypatch):
     monkeypatch.setattr(SavitzkyGolayFilter, "_compute_kernel", identity_kernel)
     transformer = SavitzkyGolayFilter(window_length="auto")
 
-    with pytest.raises(ValueError, match="Could not score any window"):
+    with pytest.raises(
+        ValueError, match="No candidate window produced a finite GCV score"
+    ):
         transformer.fit(np.ones((1, 7)))
 
 
@@ -530,3 +532,10 @@ def test_savitzky_golay_filter_snapshot_interp():
         ]
     )
     assert np.allclose(result, expected, atol=1e-12)
+
+
+def test_auto_window_preserves_quadratic_with_interp():
+    X = np.arange(21.0)[None, :] ** 2
+    sg = SavitzkyGolayFilter(window_length="auto", polyorder=2, mode="interp")
+    assert sg.fit(X).window_length_ == 5
+    np.testing.assert_allclose(sg.transform(X), X, atol=1e-12)
